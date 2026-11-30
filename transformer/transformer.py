@@ -14,6 +14,8 @@ class MultiLayerTransformer(nn.Module):
                  use_checkpointing=False,
                  use_flash=True,
                  lora_rank=0,
+                 kvcache_enabled=False,
+                 kvcache_implementation='dynamic',
                 ):
         super(MultiLayerTransformer, self).__init__()
         
@@ -27,6 +29,8 @@ class MultiLayerTransformer(nn.Module):
                 seq_len=seq_len,
                 use_flash=use_flash,
                 lora_rank=lora_rank,
+                kvcache_enabled=kvcache_enabled,
+                kvcache_implementation=kvcache_implementation,
             ))
 
     def forward(self, x, attention_mask=None):
@@ -38,6 +42,10 @@ class MultiLayerTransformer(nn.Module):
                 x = layer(x, attention_mask)
 
         return x
+
+    def clean_kvcache(self):
+        for layer in self.layers:
+            layer.clean_kvcache()
 
     def apply_lora(self):
         for layer in self.layers:

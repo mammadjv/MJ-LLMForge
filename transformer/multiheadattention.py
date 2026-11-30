@@ -15,6 +15,8 @@ class CMHAttention(nn.Module):
                  lora_rank=0,
                  lora_alpha=16,
                  attention_dropout=0.0,
+                 kvcache_enabled=False,
+                 kvcache_implementation='dynamic',
                 ):
         super(CMHAttention, self).__init__()
 
@@ -68,6 +70,11 @@ class CMHAttention(nn.Module):
         self.project = nn.Linear(self.embed_dim, self.embed_dim)
         self.lora_merged = False
 
+        self.register_buffer("kcache", None, persistent=False)
+        self.register_buffer("vcache", None, persistent=False)
+        self.kvcache_enabled = kvcache_enabled
+        self.kvcache_implementation = kvcache_implementation
+
     @staticmethod
     def qk_rms_norm(x, gamma, eps=1e-6):
         dtype = x.dtype
@@ -86,9 +93,14 @@ class CMHAttention(nn.Module):
             self.v.weight += self.lora_scale * (self.Bv @ self.Av)
             self.lora_merged = True
 
+    def clean_kvcache(self):
+        self.kcache = None
+        self.vcache = None
+
     def forward(self, x, attention_mask=None):
+
         B, N, C = x.shape
-        
+
         C_heads = C//self.num_heads
 
         x_norm = self.ln1(x)
@@ -97,7 +109,7 @@ class CMHAttention(nn.Module):
         k = self.k(x_norm).reshape(B, N, self.num_heads, C_heads).transpose(-2, -3) # (B, num_heads, N, C_heads)
         q = self.q(x_norm).reshape(B, N, self.num_heads, C_heads).transpose(-2, -3) # (B, num_heads, N, C_heads)
         v = self.v(x_norm).reshape(B, N, self.num_heads, C_heads).transpose(-2, -3) # (B, num_heads, N, C_heads)
-
+    
         if self.lora_rank > 0 and not self.lora_merged:
             k_lora = F.linear(
                 F.linear(x_norm, self.Ak),
@@ -124,8 +136,20 @@ class CMHAttention(nn.Module):
 
         active_mask = attention_mask if attention_mask is not None else self.attention_mask
 
-        if active_mask.size(-1) > N:
+        if attention_mask is None and active_mask.size(-1) > N:
             active_mask = active_mask[..., :N, :N]
+
+        if self.kvcache_enabled:
+            # prefill phase
+            if self.kcache is None and self.vcache is None:
+                self.kcache = k.detach().clone()
+                self.vcache = v.detach().clone()
+
+            # decode phase
+            else:
+                k = self.kcache = torch.cat([self.kcache, k], dim=2)
+                v = self.vcache = torch.cat([self.vcache, v], dim=2)
+                active_mask = None
 
         if self.use_flash:
             combined_tokens = F.scaled_dot_product_attention(q, k, v,
