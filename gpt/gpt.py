@@ -45,15 +45,15 @@ class GPT(nn.Module):
 
     def forward(self, x, causal_mask=None):
         if self.processed_tokens == 0 or not self.kvcache_enabled:
-            embedded_chars = self.embeddin_table(x) + self.pos_embed(torch.arange(x.shape[1], device=x.device))
+            embedded_tokens = self.embeddin_table(x) + self.pos_embed(torch.arange(x.shape[1], device=x.device))
             self.processed_tokens += x.shape[1]
 
         else:
-            embedded_chars = self.embeddin_table(x) + self.pos_embed(torch.tensor(self.processed_tokens, device=x.device))
+            embedded_tokens = self.embeddin_table(x) + self.pos_embed(torch.tensor(self.processed_tokens, device=x.device))
             self.processed_tokens += 1
 
-        embedded_chars = self.dropout(embedded_chars)
-        output = self.transformer(embedded_chars, causal_mask)
+        embedded_tokens = self.dropout(embedded_tokens)
+        output = self.transformer(embedded_tokens, causal_mask)
         output = self.ln_f(output)
         return self.classifier(output)
 
