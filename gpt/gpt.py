@@ -53,6 +53,9 @@ class GPT(nn.Module):
 
         embedded_tokens = self.dropout(embedded_tokens)
         output = self.transformer(embedded_tokens, causal_mask, current_seq_len=current_seq_len_)
+        if not self.training:
+            output = output[:, -1:, :]
+
         output = self.ln_f(output)
         return self.classifier(output)
 
