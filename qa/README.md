@@ -31,15 +31,19 @@ The evaluation uses **3,000 questions from unseen, held-out SQuAD 2.0 shards** w
 
 **The custom QLoRA implementation preserved essentially the same downstream QA performance as standard LoRA at the best-performing rank.** Its F1 was just **1.03 percentage points** below the rank-16 official GPT-2 XL LoRA baseline. These are individual-run results, not proof that NF4 always improves accuracy.
 
+**Fine-tuning speed:** Across four GPUs, standard LoRA reached approximately **15.5k tokens/sec**, versus **14.2k tokens/sec** for NF4 QLoRA in the recorded runs. See [Fine-tuning throughput](#fine-tuning-throughput) for the eight-configuration comparison and measurement caveats.
+
 ## Contents
 
 - [Starting point and QA task](#starting-point-and-qa-task)
 - [Implementing LoRA inside CMHA](#implementing-lora-inside-cmha)
 - [Implementing the QLoRA pathway](#implementing-the-qlora-pathway)
 - [Building the autoregressive QA pipeline](#building-the-autoregressive-qa-pipeline)
+- [KV caching and decoding performance](#kv-caching-and-decoding-performance)
 - [Experimental setup](#experimental-setup)
 - [Benchmark results](#benchmark-results)
 - [Training dynamics and checkpoint selection](#training-dynamics-and-checkpoint-selection)
+  - [Fine-tuning throughput](#fine-tuning-throughput)
 - [Checkpoints and reproduction](#checkpoints-and-reproduction)
 
 ## Starting point and QA task
@@ -183,6 +187,31 @@ For nonempty references, F1 is the harmonic mean of unigram-token precision and 
 
 All checkpoints were evaluated on the same **3,000 examples**; the evaluation output reports **0 prompts initially longer than the context window**.
 
+## KV caching and decoding performance
+
+### From an unstable inference path to a compile-friendly cache
+
+My first KV-cache implementation was inefficient: K/V tensors grew through `torch.cat` on every decoding step, while Python-side counters and mutable cache state made `torch.compile` specialize and recompile repeatedly. The dynamic-cache compiled run eventually hit the recompilation limit and fell back to eager execution, so those early numbers were a poor measure of what compilation could achieve.
+
+I refactored token-position and cache-length bookkeeping into PyTorch tensor buffers and used preallocated, in-place-updated K/V storage for the **static** cache. I also kept FP16 autocast active across the generation loop rather than reopening it for every token. This made the static path much more stable to benchmark; the growing dynamic-cache implementation remained unsuitable for this compiled comparison.
+
+### Prompt-length benchmark
+
+Using the rank-32 LoRA checkpoint on a single V100, I compared **static KV cache versus no cache**, each in eager mode and with `torch.compile(dynamic=True)`. Synthetic prompts of 128, 256, 512, and 768 tokens were followed by 150 generated tokens, without early stopping. Each configuration used 10 timed runs after warmup. The table reports median *decode* throughput, excluding the first-token prefill.
+
+| Prompt tokens | Static cache + compile | No cache + compile | Static cache + eager | No cache + eager |
+|:--|--:|--:|--:|--:|
+| 128 | **34.80** | 33.38 | 19.80 | **20.28** |
+| 256 | **34.42** | 31.24 | **19.69** | 19.36 |
+| 512 | **34.16** | 24.44 | 19.67 | **19.82** |
+| 768 | **33.83** | 17.06 | **20.15** | 14.57 |
+
+*Median generated tokens per second; higher is better.*
+
+The result changes with context length. At 128 tokens, compiled no-cache inference nearly matches compiled static caching. By 768 tokens, **static caching is 1.98× faster with compilation** (33.83 vs. 17.06 tok/s) and **1.38× faster in eager mode** (20.15 vs. 14.57 tok/s). Cached decode throughput stays nearly flat because prior tokens are reused; without caching, the model repeatedly processes the growing prefix. Compilation further improves the static one-token decoding path, while the cost of full-context recomputation becomes increasingly visible in the no-cache baseline.
+
+These are isolated throughput measurements, not SQuAD accuracy evaluations. The fixed-length sweep makes the cache/no-cache comparison more informative than the original mixed-length QA prompts, especially at longer contexts.
+
 ## Experimental setup
 
 ### Models and adaptation methods
@@ -319,6 +348,34 @@ The original trainer log records **five 10,000-step experiments**, and the QLoRA
 | NF4 3 | QLoRA · r=8 | `qlora=true`, `--lora_rank 8` | Q/K/V adapters; NF4 backbone |
 
 All plotted points are taken directly from the logged `avg train loss` and `avg val loss` summaries; curves are not smoothed or interpolated. The 50 validation summaries per configuration are periodic measurements of the validation objective, not the final 3,000-question autoregressive EM/F1 evaluation.
+
+### Fine-tuning throughput
+
+To quantify adaptation speed in addition to loss and downstream QA accuracy, I measured **training throughput in tokens per second** for all eight `gpt2-xl-from-scratch` fine-tuning configurations. Each run used **four GPUs with Distributed Data Parallel (DDP)** and 10,000 optimizer updates. The table reports the **median of the trainer's logged values from optimizer steps 101–10,000** (9,900 observations per run), excluding the first 100 warm-up steps.
+
+| Fine-tuning method | Configuration | Median training throughput (tok/s) |
+|:--|:--|--:|
+| LoRA | Rank 32 | **15,519** |
+| LoRA | Rank 16 | **15,582** |
+| LoRA | Rank 8 | **15,599** |
+| NF4 QLoRA | Rank 32 | **14,195** |
+| NF4 QLoRA | Rank 16 | **14,244** |
+| NF4 QLoRA | Rank 8 | **14,280** |
+| Partial FT | First 8 Transformer blocks frozen (40 trainable) | 8,743 |
+| Partial FT | First 16 Transformer blocks frozen (32 trainable) | 10,495 |
+
+The trainer computes aggregate **packed input-token throughput across the four GPU ranks** for each optimizer update, including gradient accumulation:
+
+```text
+tokens_per_second = (grad_accum_steps × iter_batch_size × seq_len × world_size)
+                    / elapsed_time_per_optimizer_update
+```
+
+These numbers count *all processed input positions*, including context/question positions masked out of the answer-only loss. They are **not answer-only supervised token counts**, per-GPU throughput, or autoregressive inference decoding speeds. The per-step measurements include the trainer's ordinary data loading, forward/backward computation, gradient synchronization, and optimizer-update work; they are not a dedicated GPU-kernel microbenchmark.
+
+**Observations.** Standard LoRA sustains approximately **15.5k tok/s** with little sensitivity to adapter rank. NF4 QLoRA sustains approximately **14.2k tok/s**, around **8–9% lower** than standard LoRA in these recorded runs, consistent with quantization/dequantization overhead potentially offsetting memory savings. Partial fine-tuning is slower in the recorded configuration, but it also uses `iter_batch_size=1` rather than the LoRA/QLoRA setting, so the partial-FT comparison is **not batch-matched**. The LoRA and QLoRA logs were collected on different compute nodes; the observed throughput gap should not be interpreted as an isolated quantization-overhead measurement.
+
+*Source: the five-run standard-LoRA/partial-FT trainer log from November 20, 2026, and the three-run NF4 QLoRA trainer log from November 26, 2026. Each median was computed from 9,900 logged `tokens/sec` values for the corresponding run.*
 
 ### LoRA, QLoRA, and partial-FT loss trajectories
 
