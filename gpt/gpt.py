@@ -40,28 +40,25 @@ class GPT(nn.Module):
         self.classifier = nn.Linear(embed_dim, dictionary_length, bias=True)
         self.classifier.weight = self.embeddin_table.weight
         self.kvcache_enabled = kvcache_enabled
-        self.processed_tokens = 0
+        self.register_buffer("processed_tokens_count", torch.tensor(0, dtype=torch.long), persistent=False)
 
 
-    def forward(self, x, causal_mask=None):
-        if self.processed_tokens == 0 or not self.kvcache_enabled:
-            embedded_tokens = self.embeddin_table(x) + self.pos_embed(torch.arange(x.shape[1], device=x.device))
-            self.processed_tokens += x.shape[1]
+    def forward(self, x, causal_mask=None, current_seq_len_=None):
+        current_seq_len = torch.arange(x.shape[1], device=x.device)
+        if self.kvcache_enabled:
+            current_seq_len = current_seq_len + self.processed_tokens_count
 
-        else:
-            embedded_tokens = self.embeddin_table(x) + self.pos_embed(torch.tensor(self.processed_tokens, device=x.device))
-            self.processed_tokens += 1
+        embedded_tokens = self.embeddin_table(x) + self.pos_embed(current_seq_len)
+        self.processed_tokens_count.add_(x.shape[1])
 
         embedded_tokens = self.dropout(embedded_tokens)
-        output = self.transformer(embedded_tokens, causal_mask)
+        output = self.transformer(embedded_tokens, causal_mask, current_seq_len=current_seq_len_)
         output = self.ln_f(output)
         return self.classifier(output)
 
     def clean_kvcache(self):
-        self.processed_tokens = 0
+        self.processed_tokens_count.zero_()
         self.transformer.clean_kvcache()
 
     def apply_lora(self):
         self.transformer.apply_lora()
-
-    
