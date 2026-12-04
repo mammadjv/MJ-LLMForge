@@ -37,6 +37,7 @@ The evaluation uses **3,000 questions from unseen, held-out SQuAD 2.0 shards** w
 - [Implementing LoRA inside CMHA](#implementing-lora-inside-cmha)
 - [Implementing the QLoRA pathway](#implementing-the-qlora-pathway)
 - [Building the autoregressive QA pipeline](#building-the-autoregressive-qa-pipeline)
+- [KV caching and decoding performance](#kv-caching-and-decoding-performance)
 - [Experimental setup](#experimental-setup)
 - [Benchmark results](#benchmark-results)
 - [Training dynamics and checkpoint selection](#training-dynamics-and-checkpoint-selection)
@@ -182,6 +183,31 @@ For each checkpoint, evaluation runs on one GPU with the same procedure:
 For nonempty references, F1 is the harmonic mean of unigram-token precision and recall. If either normalized prediction or reference is empty, F1 is **1 only if both are empty**; otherwise it is **0**.
 
 All checkpoints were evaluated on the same **3,000 examples**; the evaluation output reports **0 prompts initially longer than the context window**.
+
+## KV caching and decoding performance
+
+### From an unstable inference path to a compile-friendly cache
+
+My first KV-cache implementation was inefficient: K/V tensors grew through `torch.cat` on every decoding step, while Python-side counters and mutable cache state made `torch.compile` specialize and recompile repeatedly. The dynamic-cache compiled run eventually hit the recompilation limit and fell back to eager execution, so those early numbers were a poor measure of what compilation could achieve.
+
+I refactored token-position and cache-length bookkeeping into PyTorch tensor buffers and used preallocated, in-place-updated K/V storage for the **static** cache. I also kept FP16 autocast active across the generation loop rather than reopening it for every token. This made the static path much more stable to benchmark; the growing dynamic-cache implementation remained unsuitable for this compiled comparison.
+
+### Prompt-length benchmark
+
+Using the rank-32 LoRA checkpoint on a single V100, I compared **static KV cache versus no cache**, each in eager mode and with `torch.compile(dynamic=True)`. Synthetic prompts of 128, 256, 512, and 768 tokens were followed by 150 generated tokens, without early stopping. Each configuration used 10 timed runs after warmup. The table reports median *decode* throughput, excluding the first-token prefill.
+
+| Prompt tokens | Static cache + compile | No cache + compile | Static cache + eager | No cache + eager |
+|:--|--:|--:|--:|--:|
+| 128 | **34.80** | 33.38 | 19.80 | **20.28** |
+| 256 | **34.42** | 31.24 | **19.69** | 19.36 |
+| 512 | **34.16** | 24.44 | 19.67 | **19.82** |
+| 768 | **33.83** | 17.06 | **20.15** | 14.57 |
+
+*Median generated tokens per second; higher is better.*
+
+The result changes with context length. At 128 tokens, compiled no-cache inference nearly matches compiled static caching. By 768 tokens, **static caching is 1.98× faster with compilation** (33.83 vs. 17.06 tok/s) and **1.38× faster in eager mode** (20.15 vs. 14.57 tok/s). Cached decode throughput stays nearly flat because prior tokens are reused; without caching, the model repeatedly processes the growing prefix. Compilation further improves the static one-token decoding path, while the cost of full-context recomputation becomes increasingly visible in the no-cache baseline.
+
+These are isolated throughput measurements, not SQuAD accuracy evaluations. The fixed-length sweep makes the cache/no-cache comparison more informative than the original mixed-length QA prompts, especially at longer contexts.
 
 ## Experimental setup
 
