@@ -33,13 +33,13 @@ class MultiLayerTransformer(nn.Module):
                 kvcache_implementation=kvcache_implementation,
             ))
 
-    def forward(self, x, attention_mask=None):
+    def forward(self, x, attention_mask=None, current_seq_len=None):
         for layer in self.layers:
             if self.use_checkpointing:
-                x = checkpoint(layer, x, attention_mask, use_reentrant=False, preserve_rng_state=True)
+                x = checkpoint(layer, x, attention_mask, current_seq_len, use_reentrant=False, preserve_rng_state=True)
 
             else:
-                x = layer(x, attention_mask)
+                x = layer(x, attention_mask, current_seq_len)
 
         return x
 

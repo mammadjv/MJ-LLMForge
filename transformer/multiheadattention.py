@@ -76,6 +76,11 @@ class CMHAttention(nn.Module):
         if self.kvcache_enabled:
             self.register_buffer("kcache", None, persistent=False)
             self.register_buffer("vcache", None, persistent=False)
+            self.register_buffer(
+                "cache_len",
+                torch.tensor(0, dtype=torch.long),
+                persistent=False,
+            )
 
 
     @staticmethod
@@ -98,57 +103,66 @@ class CMHAttention(nn.Module):
 
 
     def clean_kvcache(self):
-        self.kcache = None
-        self.vcache = None
+        if not self.kvcache_enabled:
+            return
 
-    def update_cache(self, k, v, active_mask):
+        self.cache_len.zero_()
+
+        if self.kvcache_implementation == "dynamic":
+            self.kcache = None
+            self.vcache = None
+
+    def update_cache(self, k, v, current_seq_len):
         if not self.kvcache_enabled:
             return None
 
-        # prefill phase
-        if self.kcache is None and self.vcache is None:
-            if self.kvcache_implementation == 'dynamic':
-                self.kcache = k.detach().clone()
-                self.vcache = v.detach().clone()
+        B, num_heads, N, C_heads = k.shape
+        # either prefill or decode
+        cache_position = torch.arange(N, device=k.device) + self.cache_len
 
+        if self.kvcache_implementation == 'dynamic':
+            # prefill
+            if self.kcache is None and self.vcache is None:
+                self.kcache = k
+                self.vcache = v
+
+            # decode
             else:
-                B, num_heads, N, C_heads = k.shape
-                initial_static_cache_shape = (B, num_heads, self.seq_len, C_heads)
-                self.register_buffer(
-                    "kcache",
-                    torch.zeros(initial_static_cache_shape, device=k.device, dtype=k.dtype),
-                    persistent=False,
-                )
+                self.kcache = torch.cat([self.kcache, k], dim=2)
+                self.vcache = torch.cat([self.vcache, v], dim=2)
 
-                self.register_buffer(
-                    "vcache",
-                    torch.zeros(initial_static_cache_shape, device=v.device, dtype=v.dtype),
-                    persistent=False,
-                )
+            k = self.kcache
+            v = self.vcache
 
-                self.kcache[:, :, :N, :] = k.detach().clone()
-                self.vcache[:, :, :N, :] = v.detach().clone()
-                self.current_cached_values_shape = list(k.shape)
-
-        # decode phase
         else:
-            if self.kvcache_implementation == 'dynamic':
-                k = self.kcache = torch.cat([self.kcache, k], dim=2)
-                v = self.vcache = torch.cat([self.vcache, v], dim=2)
-                active_mask = None
+            # init static cache
+            active_mask = None
+            if self.kcache is None and self.vcache is None:
+                shape = (B, num_heads, self.seq_len, C_heads)
+                self.kcache = torch.zeros(
+                    shape, device=k.device, dtype=k.dtype
+                )
 
-            else:
-                current_seq_len = self.current_cached_values_shape[2]
-                self.kcache[:, :, current_seq_len:current_seq_len+1, :] = k.detach().clone()
-                self.vcache[:, :, current_seq_len:current_seq_len+1, :] = v.detach().clone()
-                self.current_cached_values_shape[2] += 1
-                k = self.kcache[:, :, :self.current_cached_values_shape[2], :]
-                v = self.vcache[:, :, :self.current_cached_values_shape[2], :]
-                active_mask = None
+                self.vcache = torch.zeros(
+                    shape, device=v.device, dtype=v.dtype
+                )
+
+            # add to seq axis
+            self.kcache.index_copy_(2, cache_position, k)
+            self.vcache.index_copy_(2, cache_position, v)
+
+            k = self.kcache[:, :, :current_seq_len, :]
+            v = self.vcache[:, :, :current_seq_len, :]
+
+        self.cache_len.add_(N)
+        active_mask = (
+            self.attention_mask[:, :, :current_seq_len, :current_seq_len]
+            if N > 1 else None
+        )
 
         return k, v, active_mask
 
-    def forward(self, x, attention_mask=None):
+    def forward(self, x, attention_mask=None, current_seq_len=None):
 
         B, N, C = x.shape
 
@@ -191,7 +205,7 @@ class CMHAttention(nn.Module):
             active_mask = active_mask[..., :N, :N]
 
         if self.kvcache_enabled:
-            k, v, active_mask = self.update_cache(k, v, active_mask)
+            k, v, active_mask = self.update_cache(k, v, current_seq_len)
 
         if self.use_flash:
             combined_tokens = F.scaled_dot_product_attention(q, k, v,
